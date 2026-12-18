@@ -155,8 +155,8 @@ module Citron
 
     def relocate_extra_schedules(resolve)
       @tails&.each_value do |schedule|
-        schedule[2] = schedule[2].unpack('L*').map(&resolve).pack('L*')
-        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+        schedule[2] = schedule[2].unpack('L*').map { |word| resolve.call(word) }.pack('L*')
+        schedule.last.each { |op| op[1] = op[1].unpack('L*').map { |word| resolve.call(word) }.pack('L*') }
       end
     end
 
@@ -194,7 +194,7 @@ module Citron
     def pack_temporaries(spans, base, others = [])
       locations = {}
       regions = []
-      overlap = ->(x, y) { x && y && x.first <= y.last && y.first <= x.last }
+
       private_end = base
       base = (1 << 30) + @scratch_prefix.values.sum(&:last) if @shared_scratch
       stop = base
@@ -202,7 +202,20 @@ module Citron
         size = @temporary.fetch(addr)
         start = base
         regions.each do |offset,limit,from,to,other|
-          next if (last < from || first > to) && others.none? { |o| overlap.(o[addr], o[other]) }
+          if last < from || first > to
+            shared = false
+            index = 0
+            while index < others.size
+              x = others[index][addr]
+              y = others[index][other]
+              if x && y && x.first <= y.last && y.first <= x.last
+                shared = true
+                break
+              end
+              index += 1
+            end
+            next unless shared
+          end
           break if start+size <= offset
           start = [start,limit].max
         end

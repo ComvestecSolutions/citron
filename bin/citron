@@ -8,6 +8,7 @@ limit = nil
 context_size = 262_144
 gpu_index = nil
 listen = false
+supervise = false
 server_options = {}
 draft = nil
 langfix = false
@@ -56,6 +57,7 @@ parser = OptionParser.new do |opts|
   opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Repetition penalty for recent tokens (default 1)') { |v| request_defaults[:repetition_penalty] = v }
   opts.separator ''
   opts.separator 'Server options (--listen)'
+  opts.on('--supervise', 'Isolate inference and retry one worker crash before output') { supervise = true }
   opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v
@@ -96,11 +98,13 @@ begin
     abort 'Stdin generation options cannot be used with --listen' unless generation_options.empty?
     abort 'draft file not found' if draft && !File.file?(draft)
     require_relative '../lib/citron/server'
-    Citron::Server.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
+    require_relative '../lib/citron/supervised_server' if supervise
+    listener = supervise ? Citron::SupervisedServer : Citron::Server
+    listener.listen(model, context_size: context_size, gpu_index: gpu_index, draft: draft, looped: looped, langfix: langfix, max_output_tokens: limit, **request_defaults, **server_options) do |server|
       %w[INT TERM].each { |signal| trap(signal) { server.shutdown } }
     end
   else
-    abort 'Server options require --listen' unless server_options.empty?
+    abort 'Server options require --listen' if supervise || !server_options.empty?
     require_relative '../lib/citron'
     Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
                            draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options)

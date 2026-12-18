@@ -27,7 +27,7 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@cache, @cache)
   end
 
-  def request(data, path = '/v1/chat/completions', pieces: [])
+  def request(data, path = '/v1/chat/completions', pieces: [], trace: nil)
     res = Response.new(200)
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
@@ -39,7 +39,7 @@ class ServerTest < Minitest::Test
           pieces.each_index(&emit) unless limit.zero?
         end
         @cache.stub(:generate, generate) do
-          @server.handle(req,res)
+          @server.handle(req,res,trace: trace)
           if res.chunked
             io = StringIO.new
             res.body.call(io)
@@ -49,6 +49,29 @@ class ServerTest < Minitest::Test
       end
     end
     [res.status,res.body]
+  end
+
+  def test_exception_log_has_location_not_message_or_prompt
+    trace = Citron::Diagnostics.new('opaque', 1)
+    _, log = capture_io do
+      status, = request({messages: [{role: 'user', content: 'private prompt'}]}, trace: trace) do
+        raise 'private error details'
+      end
+      assert_equal 500, status
+    end
+    assert_includes log, 'graph_bind'
+    assert_includes log, 'RuntimeError'
+    assert_includes log, 'server_test.rb:'
+    refute_includes log, 'private'
+  end
+
+  def test_properties_advertise_vision_only_when_projector_is_configured
+    @server.instance_variable_set(:@model, Struct.new(:metadata, :path).new({'tokenizer.chat_template'=>'template'}, '/models/test.gguf'))
+    @server.instance_variable_set(:@defaults, Citron::Sampling.new(reasoning:'off'))
+
+    refute @server.send(:properties).dig(:modalities, :vision)
+    @server.instance_variable_set(:@images, Object.new)
+    assert @server.send(:properties).dig(:modalities, :vision)
   end
 
   def test_request_overrides_server_defaults_for_one_turn
@@ -68,6 +91,19 @@ class ServerTest < Minitest::Test
       field = params.empty? ? 'reasoning_content' : 'content'
       assert_equal 'hello', JSON.parse(body).dig('choices', 0, 'message', field)
     end
+  end
+
+  def test_reasoning_effort_none_aliases_off
+    status, body = request({messages: [{role: 'user', content: 'Hi'}], reasoning_effort: 'none'}, pieces: ['hello']) do |sampling, _, _|
+      assert_equal 0.7, sampling.temperature
+      assert_equal 0.80, sampling.top_p
+      assert_equal 1.5, sampling.presence_penalty
+    end
+
+    assert_equal 200, status
+    message = JSON.parse(body).dig('choices', 0, 'message')
+    assert_equal 'hello', message['content']
+    refute message.key?('reasoning_content')
   end
 
   def test_stop_across_utf8_and_token_boundaries

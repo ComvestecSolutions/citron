@@ -108,8 +108,8 @@ module Citron
     def relocate_extra_schedules(resolve)
       super
       @verify.each_value do |schedule|
-        schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
-        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
+        schedule[1] = schedule[1].unpack('L*').map { |word| resolve.call(word) }.pack('L*')
+        schedule.last.each { |op| op[1] = op[1].unpack('L*').map { |word| resolve.call(word) }.pack('L*') }
       end
     end
 

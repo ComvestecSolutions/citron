@@ -207,14 +207,46 @@ module Citron
     end
     public attr_reader :temporary_conflicts
 
+    class TemporaryAddresses
+      attr_writer :locations
+
+      def initialize(temporary, next_temporary)
+        @ranges = temporary.map { |addr,size| [addr,addr+size] }.sort_by(&:first)
+        @next_temporary = next_temporary
+      end
+
+      def owner(word)
+        return unless word >= Graph::TEMP_BASE && word < @next_temporary
+        low, high = 0, @ranges.size
+        while low < high
+          middle = (low+high)/2
+          if word < @ranges[middle][1]
+            high = middle
+          else
+            low = middle+1
+          end
+        end
+        range = @ranges[low]
+        return unless range
+        addr,finish = range
+        addr if addr <= word && word < finish
+      end
+
+      def call(word)
+        addr = owner(word)
+        return word unless addr
+        @locations.fetch(addr)+word-addr
+      end
+    end
+
     # Where each temporary is first and last used in OPS, an op sequence
     # (generic or fused; :direct entries carry packed verification rows).
-    def lifetimes(ops, owner)
+    def lifetimes(ops, addresses)
       spans = {}
       ops.each_with_index do |(kernel, _, args), index|
         words = kernel == :direct ? args[1].unpack('L*') : temporary_operands(kernel,args)
         words.each do |word|
-          if (base_addr = owner.call(word))
+          if (base_addr = addresses.owner(word))
             (spans[base_addr] ||= [index,index])[1] = index
           end
         end
@@ -272,14 +304,9 @@ module Citron
     end
 
     def place_temporaries
-      ends = @temporary.map { |addr,size| addr+size }
-      addrs = @temporary.keys
-      owner = lambda do |word|
-        next unless word >= TEMP_BASE && word < @next_temporary
-        addrs.fetch(ends.bsearch_index { |e| word < e })
-      end
-      spans = lifetimes(@dispatches, owner)
-      others = (@placement_schedules + extra_placement_schedules).map { |label, ops| [label, lifetimes(ops, owner)] }
+      addresses = TemporaryAddresses.new(@temporary,@next_temporary)
+      spans = lifetimes(@dispatches, addresses)
+      others = (@placement_schedules + extra_placement_schedules).map { |label, ops| [label, lifetimes(ops, addresses)] }
       locations = {}
       pinned_temporaries.uniq.each do |addr|
         locations[addr] = reserve(@temporary.fetch(addr)) if @temporary.key?(addr)
@@ -290,19 +317,22 @@ module Citron
       locations.merge!(placements)
       @temporary_conflicts = placement_conflicts([['generic', spans], *others], locations) if Graph.check_temporaries
       @words = stop
-      resolve = lambda do |word|
-        addr = owner.call(word)
-        next word unless addr
-        locations.fetch(addr) + word-addr
+      addresses.locations = locations
+      @resolve = addresses
+      @position,@input,@output = [@position,@input,@output].map { |word| addresses.call(word) }
+      relocate_extra_inputs(addresses)
+      @checkpoints.transform_values! { |word| addresses.call(word) }
+      @dispatches.each { |_,_,args| args.map! { |word| addresses.call(word) } }
+      @prompt_dispatches.each { |op| op[1] = op[1].unpack('L*').map { |word| addresses.call(word) }.pack('L*') }
+      params = @prompt_params.unpack('L*')
+      params.each_index do |index|
+        word = params[index]
+        resolved = addresses.call(word)
+        raise "temporary address resolution returned nil for prompt parameter #{index}: #{word.inspect}" if resolved.nil?
+        params[index] = resolved
       end
-      @resolve = resolve
-      @position,@input,@output = [@position,@input,@output].map(&resolve)
-      relocate_extra_inputs(resolve)
-      @checkpoints.transform_values!(&resolve)
-      @dispatches.each { |_,_,args| args.map!(&resolve) }
-      @prompt_dispatches.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
-      @prompt_params = @prompt_params.unpack('L*').map(&resolve).pack('L*')
-      relocate_extra_schedules(resolve)
+      @prompt_params = params.pack('L*')
+      relocate_extra_schedules(addresses)
     end
   end
 end

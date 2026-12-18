@@ -4,15 +4,21 @@ require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
 require_relative 'prompt_cache'
+require_relative 'diagnostics'
 
 module Citron
   class Server
     class Timings
-      attr_reader :predicted_n
+      attr_reader :predicted_n, :trace
+
+      def initialize(trace = nil)
+        @trace = trace
+      end
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
 
       def start_prompt(fresh, cached)
+        @trace&.stage(:prefill, fresh_tokens: fresh, cached_tokens: cached)
         @prompt_n, @cache_n = fresh, cached
         @predicted_n = 0
         @start = clock
@@ -26,6 +32,7 @@ module Citron
       end
 
       def finish_prompt
+        @trace&.stage(:decode)
         @decode_start = clock
         @processed = @cache_n + @prompt_n
         report_progress
@@ -139,7 +146,7 @@ module Citron
       server
     end
 
-    def handle(req, res)
+    def handle(req, res, trace: nil)
       res['Content-Type'] = 'application/json'
       route = req.path
       method = req.request_method
@@ -148,7 +155,7 @@ module Citron
                when '/health' then {status: 'ok'}
                when '/props' then properties
                when '/tools' then []
-               when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
+               when '/slots' then [{id: 0, is_processing: busy?, n_ctx: @capacity}]
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{@name}" then model
                when '/v1/chat/completions', '/v1/completions'
@@ -157,25 +164,29 @@ module Citron
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
                  return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
-                 return completion(res, data, route == '/v1/chat/completions', req['x-conversation-id'])
+                 return completion(res, data, route == '/v1/chat/completions', req['x-conversation-id'], trace)
                else return error(res, 404, 'Unknown endpoint')
                end
       return error(res, 405, 'Use GET') unless %w[GET HEAD].include?(method)
       res.body = JSON.generate(result)
-    rescue JSON::ParserError
+    rescue JSON::ParserError => e
+      trace&.log(:invalid_json, error: e)
       error(res, 400, 'Invalid JSON')
     rescue ArgumentError => e
+      trace&.log(:invalid_request, error: e)
       error(res, 400, e.message)
     rescue StandardError => e
-      warn "citron: #{e.full_message}"
+      (trace || Diagnostics).log(:inference_error, error: e)
       error(res, 500, 'Inference failed')
     end
 
     private
 
+    def busy? = @slot.locked?
+
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
-       modalities: {vision: false, audio: false, video: false},
+       modalities: {vision: !!@images, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed || -1,
@@ -189,7 +200,7 @@ module Citron
       res.body = JSON.generate(error: {message: message, type: status == 500 ? 'server_error' : 'invalid_request_error', code: code})
     end
 
-    def completion(res, data, chat, conversation_id)
+    def completion(res, data, chat, conversation_id, trace)
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -215,12 +226,15 @@ module Citron
         effort = @reasoning
         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
         effort = data['reasoning_effort'] if data['reasoning_effort']
+        effort = 'off' if effort == 'none'
       end
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
+      trace&.stage(:tokenize, stream: stream)
       ids = chat ? Chat.tokens(@vocab, @specials, text) : Vocab.tokens(@vocab, text)
+      trace&.stage(:image_setup, images: conversation.images.size) if chat && !conversation.images.empty?
       ids = with_images(ids, conversation.images) if chat
       room = @capacity - ids.length
       raise ArgumentError, "prompt has #{ids.length} tokens with a context size of #{@capacity}" unless room.positive?
@@ -244,11 +258,13 @@ module Citron
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      timings = Timings.new
+      timings = Timings.new(trace)
       generate = proc do |&emit|
         @slot.synchronize do
+          trace&.stage(:graph_bind, completion_id: base[:id], prompt_tokens: ids.size, max_tokens: limit, draft: !!@draft)
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
           stats = timings.to_h
+          trace&.log(:generated, completion_id: base[:id], finish: reason, generated_tokens: stats[:predicted_n])
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
@@ -257,13 +273,13 @@ module Citron
       end
       if stream
         stream_response(res, base, chat, stream_options['include_usage'], live_timings && timings, generate,
-                        progress && timings)
+                        progress && timings, trace: trace)
       else
         complete_response(res, base, chat, generate)
       end
     end
 
-    def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil)
+    def stream_response(res, base, chat, include_usage, live_timings, generate, progress = nil, trace: nil)
       res['Content-Type'] = 'text/event-stream'
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
@@ -290,7 +306,7 @@ module Citron
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
         # Closing the browser stream unwinds the active GPU request.
       rescue StandardError => e
-        warn "citron: #{e.full_message}"
+        (trace || Diagnostics).log(:inference_error, error: e)
         send_event.call(error: {type: 'server_error', message: 'Inference failed'})
         socket.write("data: [DONE]\n\n")
       end
