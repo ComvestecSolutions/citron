@@ -57,6 +57,7 @@ module Citron
   # One resident sequence. The token history describes the KV actually written on
   # device, including any accepted draft tokens. Checkpoints only belong to this history.
   class PromptCache
+    class Cancelled < StandardError; end
     SPACING = 8192
     Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
     attr_reader :cached_tokens
@@ -125,7 +126,7 @@ module Citron
     def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
-      timings&.trace&.stage(:cache_restore)
+      timings.trace.stage(:cache_restore) if timings&.respond_to?(:trace) && timings.trace
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
@@ -148,7 +149,18 @@ module Citron
           @drafter.rewind(nil)
         end
         @target.prefill(ids.slice(pos,stop-pos)) do |first,n|
-          timings&.advance_prompt(n)
+          begin
+            timings&.advance_prompt(n)
+          rescue Cancelled
+            # The drafter may have skipped the prefix of this batch in
+            # anticipation of a sliding window that will never arrive.
+            if @drafter
+              @target.rewind(0,nil)
+              @drafter.rewind(nil)
+              self.checkpoints = {}
+            end
+            raise
+          end
           next unless @drafter
           offset = [stop-2048-first,0].max
           retained = [n-2048,0].max
@@ -167,9 +179,9 @@ module Citron
       @target.langfix_phase = LangFixPhase.new(@vocab,ids) if @langfix
       row = @target.step(ids.last)
       token = sampling.sample(row,rng)
+      @drafter&.inject(boundary,1,defer:true)
       timings&.finish_prompt
       if @drafter
-        @drafter.inject(boundary,1,defer:true)
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
@@ -181,6 +193,8 @@ module Citron
           token = sampling.sample(@target.step(token),rng) if i+1 < limit
         end
       end
+    rescue Cancelled
+      raise
     rescue StandardError
       # A failed dispatch may already have changed part of the device state.
       release_graph

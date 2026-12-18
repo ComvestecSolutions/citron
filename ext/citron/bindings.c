@@ -1,5 +1,6 @@
 #include "bindings.h"
 #include "weights.h"
+#include <ruby/thread.h>
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
@@ -105,22 +106,53 @@ static VALUE buffer_write(VALUE self, VALUE offset, VALUE length, VALUE input) {
 }
 
 // Both Metal's shared arena and Vulkan's mapped staging buffer are CPU accessible.
-void citron_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore) {
-    if (pos < 0 || left > (size_t)(INT64_MAX - pos))
-        rb_raise(rb_eRangeError, "invalid session file range");
-    while (left) {
-        size_t size = left < (8 << 20) ? left : (8 << 20);
-        ssize_t n = restore ? pread(fd, p, size, pos) : pwrite(fd, p, size, pos);
+typedef struct {
+    int fd, restore, error;
+    int64_t pos;
+    char *p;
+    size_t left;
+} FileTransfer;
+
+static void *transfer_file(void *arg) {
+    FileTransfer *t = arg;
+    while (t->left) {
+        size_t size = t->left < (8 << 20) ? t->left : (8 << 20);
+        ssize_t n = t->restore ? pread(t->fd, t->p, size, t->pos) : pwrite(t->fd, t->p, size, t->pos);
         if (n < 0 && errno == EINTR)
             continue;
-        if (n < 0)
-            rb_sys_fail("transferring session KV");
-        if (!n)
-            rb_raise(rb_eIOError, "short session KV transfer");
-        pos += n;
-        p += n;
-        left -= n;
+        if (n <= 0) {
+            if (n < 0)
+                t->error = errno;
+            break;
+        }
+        t->pos += n;
+        t->p += n;
+        t->left -= n;
     }
+    return NULL;
+}
+
+static VALUE transfer_unlocked(VALUE arg) {
+    rb_thread_call_without_gvl(transfer_file, (void *)arg, NULL, NULL);
+    return Qnil;
+}
+
+static VALUE clear_busy(VALUE arg) {
+    *(int *)arg = 0;
+    return Qnil;
+}
+
+void citron_transfer_file(int fd, int64_t pos, char *p, size_t left, int restore, int *busy) {
+    if (pos < 0 || left > (size_t)(INT64_MAX - pos))
+        rb_raise(rb_eRangeError, "invalid session file range");
+    FileTransfer t = {.fd = fd, .restore = restore, .pos = pos, .p = p, .left = left};
+    // Prevent an explicit close or remap while the GVL is released.
+    *busy = 1;
+    rb_ensure(transfer_unlocked, (VALUE)&t, clear_busy, (VALUE)busy);
+    if (t.error)
+        rb_syserr_fail(t.error, "transferring session KV");
+    if (t.left)
+        rb_raise(rb_eIOError, "short session KV transfer");
 }
 
 void Init_citron_native(void) {
