@@ -1,4 +1,4 @@
-**Ports to other hardware, including macOS, are available; see the [wiki](https://github.com/kazuho/citron/wiki).**
+**For ports to other hardware, see the [wiki](https://github.com/kazuho/citron/wiki). The MacOS port is in the [macOS branch](https://github.com/kazuho/citron/tree/macOS).**
 
 # Citron
 
